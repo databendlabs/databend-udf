@@ -1,7 +1,6 @@
 """Simple client library for testing Databend UDF servers."""
 
-import json
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import pyarrow as pa
 import pyarrow.flight as fl
@@ -174,41 +173,10 @@ class UDFClient:
         return self.client.get_flight_info(descriptor)
 
     @staticmethod
-    def format_stage_mapping(stage_locations: Iterable[Dict[str, Any]]) -> str:
-        """Serialize stage mapping entries to the Databend header payload."""
-
-        serialized_entries: List[Dict[str, Any]] = []
-        for entry in stage_locations:
-            if not isinstance(entry, dict):
-                raise ValueError("stage_locations entries must be dictionaries")
-            if "param_name" not in entry:
-                raise ValueError("stage_locations entry requires 'param_name'")
-            serialized_entries.append(entry)
-
-        return json.dumps(serialized_entries)
-
-    @staticmethod
     def _build_flight_headers(
         headers: Dict[str, Any] = None,
-        stage_locations: Iterable[Dict[str, Any]] = None,
-    ) -> Sequence[Tuple[str, str]]:
-        """Construct Flight headers for a UDF call.
-
-        ``stage_locations`` becomes a single header named ``databend-stage-mapping``
-        whose value is a JSON array. This mirrors what Databend Query sends to
-        external UDF servers. Example HTTP-style representation::
-
-            databend-stage-mapping: [
-              {
-                "param_name": "stage_loc",
-                "relative_path": "input/2024/",
-                "stage_info": { ... StageInfo JSON ... }
-              }
-            ]
-
-        Multiple stage parameters simply append more objects to the array.
-        Additional custom headers can be supplied through ``headers``.
-        """
+    ) -> Sequence[Tuple[bytes, bytes]]:
+        """Construct Flight headers for a UDF call."""
         headers = headers or {}
         flight_headers: List[Tuple[bytes, bytes]] = []
 
@@ -223,10 +191,6 @@ class UDFClient:
                     (str(key).encode("utf-8"), str(value).encode("utf-8"))
                 )
 
-        if stage_locations:
-            payload = UDFClient.format_stage_mapping(stage_locations)
-            flight_headers.append((b"databend-stage-mapping", payload.encode("utf-8")))
-
         return flight_headers
 
     def call_function(
@@ -234,7 +198,6 @@ class UDFClient:
         function_name: str,
         *args,
         headers: Dict[str, Any] = None,
-        stage_locations: Iterable[Dict[str, Any]] = None,
     ) -> List[Any]:
         """
         Call a UDF function with given arguments.
@@ -250,7 +213,7 @@ class UDFClient:
 
         # Call function
         descriptor = fl.FlightDescriptor.for_path(function_name)
-        flight_headers = self._build_flight_headers(headers, stage_locations)
+        flight_headers = self._build_flight_headers(headers)
         options = (
             fl.FlightCallOptions(headers=flight_headers) if flight_headers else None
         )
@@ -272,7 +235,6 @@ class UDFClient:
         self,
         function_name: str,
         headers: Dict[str, Any] = None,
-        stage_locations: Iterable[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[Any]:
         """
@@ -289,7 +251,7 @@ class UDFClient:
 
         # Call function
         descriptor = fl.FlightDescriptor.for_path(function_name)
-        flight_headers = self._build_flight_headers(headers, stage_locations)
+        flight_headers = self._build_flight_headers(headers)
         options = (
             fl.FlightCallOptions(headers=flight_headers) if flight_headers else None
         )

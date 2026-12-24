@@ -145,6 +145,28 @@ def expand_pairs(left: List[int], right: List[int]):
 SELECT * FROM expand_pairs([1, 2, 3], [10, 20, 30]);
 ```
 
+### Reading Stage Files (`get_presigned_url`)
+
+Pass short-lived presigned URLs from Databend's `get_presigned_url(@stage, path [, expire_secs])` as regular `VARCHAR` arguments:
+
+```python
+import urllib.request
+from databend_udf import udf
+
+@udf(input_types=["VARCHAR"], result_type="VARCHAR", io_threads=32)
+def read_stage_text(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        return resp.read().decode("utf-8")
+```
+
+```sql
+CREATE FUNCTION read_stage_text (VARCHAR) RETURNS VARCHAR
+LANGUAGE python HANDLER = 'read_stage_text' ADDRESS = 'http://0.0.0.0:8815';
+
+SELECT f.name, read_stage_text(get_presigned_url(@my_stage, f.name, 600))
+FROM list_stage(location => '@my_stage/prefix/') AS f;
+```
+
 ### I/O Bound Functions
 
 For I/O-bound functions (e.g., network requests, file operations), use `io_threads` to enable parallel processing of rows within a batch:

@@ -137,17 +137,6 @@ def types_server():
 
 
 @pytest.fixture
-def stage_server():
-    """Server with stage-aware UDFs.
-
-    Use for: Testing StageLocation parameter handling.
-    """
-    manager = _create_fixture("stage_server.py", "stage server")
-    yield manager
-    manager.stop()
-
-
-@pytest.fixture
 def concurrency_server():
     """Server with concurrency-limited functions.
 

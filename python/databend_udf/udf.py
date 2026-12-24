@@ -16,7 +16,6 @@ import json
 import logging
 import inspect
 import time
-from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from threading import Semaphore
 from typing import (
@@ -32,7 +31,6 @@ from typing import (
     Sequence,
     Iterable,
 )
-from typing import get_args, get_origin
 from prometheus_client import Counter, Gauge, Histogram
 from prometheus_client import start_http_server
 import threading
@@ -108,219 +106,6 @@ class HeadersMiddlewareFactory(ServerMiddlewareFactory):
         return HeadersMiddleware(headers)
 
 
-def _safe_json_loads(payload: Union[str, bytes, None]) -> Optional[Any]:
-    if payload is None:
-        return None
-    if isinstance(payload, bytes):
-        payload = payload.decode("utf-8")
-    if not isinstance(payload, str):
-        return None
-    payload = payload.strip()
-    if not payload:
-        return None
-    try:
-        return json.loads(payload)
-    except json.JSONDecodeError:
-        logger.debug("Failed to decode JSON payload: %s", payload)
-        return None
-
-
-def _ensure_dict(value: Any) -> Dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    decoded = _safe_json_loads(value) if isinstance(value, (str, bytes)) else None
-    return decoded if isinstance(decoded, dict) else {}
-
-
-def _extract_param_name(entry: Dict[str, Any]) -> Optional[str]:
-    for key in ("param_name", "name", "arg_name", "stage_param", "parameter", "param"):
-        value = entry.get(key)
-        if value:
-            return str(value)
-    return None
-
-
-@dataclass
-class StageLocation:
-    """Structured representation of a stage argument resolved by Databend."""
-
-    name: str
-    stage_name: str
-    stage_type: str
-    storage: Dict[str, Any]
-    relative_path: str
-    raw_info: Dict[str, Any]
-
-    @classmethod
-    def from_header_entry(
-        cls, param_name: str, entry: Dict[str, Any]
-    ) -> "StageLocation":
-        entry = entry or {}
-        if not isinstance(entry, dict):
-            entry = {}
-
-        stage_info = entry.get("stage_info") or entry.get("stage") or entry.get("info")
-        if not isinstance(stage_info, dict):
-            stage_info = _ensure_dict(stage_info)
-        raw_info = stage_info if stage_info else entry
-
-        stage_name = (
-            entry.get("stage_name") or stage_info.get("stage_name")
-            if isinstance(stage_info, dict)
-            else None
-        )
-        if not stage_name:
-            stage_name = entry.get("name") or param_name
-
-        stage_type_raw = entry.get("stage_type")
-        if stage_type_raw is None and isinstance(stage_info, dict):
-            stage_type_raw = stage_info.get("stage_type")
-
-        stage_type = ""
-        if isinstance(stage_type_raw, str):
-            stage_type = stage_type_raw
-        elif isinstance(stage_type_raw, dict):
-            for candidate in ("type", "stage_type"):
-                candidate_value = stage_type_raw.get(candidate)
-                if candidate_value:
-                    stage_type = str(candidate_value)
-                    break
-            if not stage_type and stage_type_raw:
-                first_value = next(iter(stage_type_raw.values()), None)
-                if first_value:
-                    stage_type = str(first_value)
-        elif stage_type_raw is not None:
-            stage_type = str(stage_type_raw)
-
-        stage_params = (
-            stage_info.get("stage_params") if isinstance(stage_info, dict) else {}
-        )
-        storage = entry.get("storage")
-        if not isinstance(storage, dict):
-            storage = _ensure_dict(storage)
-        if not storage and isinstance(stage_params, dict):
-            storage = _ensure_dict(stage_params.get("storage"))
-        if not isinstance(storage, dict):
-            storage = {}
-
-        relative_path = (
-            entry.get("relative_path")
-            or entry.get("path")
-            or entry.get("stage_path")
-            or entry.get("prefix")
-            or entry.get("pattern")
-            or entry.get("file_path")
-        )
-        if isinstance(relative_path, dict):
-            relative_path = relative_path.get("path") or relative_path.get("value")
-        if relative_path is None:
-            relative_path = ""
-
-        return cls(
-            name=str(param_name),
-            stage_name=str(stage_name) if stage_name is not None else "",
-            stage_type=stage_type,
-            storage=storage,
-            relative_path=str(relative_path),
-            raw_info=raw_info if isinstance(raw_info, dict) else {},
-        )
-
-
-def _annotation_matches_stage_location(annotation: Any) -> bool:
-    if annotation is None:
-        return False
-    if annotation is StageLocation:
-        return True
-    if isinstance(annotation, str):
-        return annotation == "StageLocation"
-
-    origin = get_origin(annotation)
-    if origin is Union:
-        return any(
-            _annotation_matches_stage_location(arg) for arg in get_args(annotation)
-        )
-
-    return False
-
-
-def _parse_stage_mapping_payload(payload: Any) -> Dict[str, StageLocation]:
-    mapping: Dict[str, StageLocation] = {}
-
-    def add_entry(param: str, value: Dict[str, Any]) -> None:
-        try:
-            mapping[param] = StageLocation.from_header_entry(param, value)
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("Failed to parse stage mapping for %s: %s", param, exc)
-
-    if isinstance(payload, list):
-        for entry in payload:
-            if not isinstance(entry, dict):
-                continue
-            param_name = _extract_param_name(entry)
-            if not param_name:
-                continue
-            add_entry(param_name, entry)
-    elif isinstance(payload, dict):
-        param_name = _extract_param_name(payload)
-        if param_name:
-            add_entry(param_name, payload)
-        else:
-            for key, value in payload.items():
-                if isinstance(value, dict):
-                    add_entry(str(key), value)
-    return mapping
-
-
-def _load_stage_mapping(header_value: Any) -> Dict[str, StageLocation]:
-    """Parse the ``databend-stage-mapping`` header into StageLocation objects.
-
-    The Flight client sends a single header whose *key* is ``databend-stage-mapping``
-    (case-insensitive). The *value* is a JSON array describing every
-    ``STAGE_LOCATION`` argument. For example::
-
-        databend-stage-mapping: [
-          {
-            "param_name": "input_stage",
-            "relative_path": "data/input/",
-            "stage_info": {
-              "stage_name": "input_stage",
-              "stage_type": "External",
-              "stage_params": {"storage": {"type": "s3", ...}}
-            }
-          },
-          {
-            "param_name": "output_stage",
-            "relative_path": "data/output/",
-            "stage_info": { ... }
-          }
-        ]
-
-    ``stage_info`` is the JSON form of Databend's ``StageInfo`` structure and is
-    forwarded verbatim so UDF handlers can access any extended metadata.
-    """
-    if header_value is None:
-        return {}
-    if isinstance(header_value, (list, tuple)):
-        header_value = header_value[0] if header_value else None
-    if header_value is None:
-        return {}
-    if isinstance(header_value, bytes):
-        header_value = header_value.decode("utf-8")
-    payload: Any = header_value
-    if isinstance(header_value, str):
-        header_value = header_value.strip()
-        if not header_value:
-            return {}
-        try:
-            payload = json.loads(header_value)
-        except json.JSONDecodeError:
-            logger.warning("Failed to decode Databend-Stage-Mapping header")
-            return {}
-    if not isinstance(payload, (list, dict)):
-        return {}
-    return _parse_stage_mapping_payload(payload)
-
-
 class Headers:
     """Wrapper providing convenient accessors for Databend request headers."""
 
@@ -345,7 +130,6 @@ class Headers:
                 self._normalized[key.lower()] = values
         self.tenant = self._get_first("x-databend-tenant", "") or ""
         self.queryid = self._get_first("x-databend-query-id", "") or ""
-        self._stage_mapping_cache: Optional[Dict[str, StageLocation]] = None
 
     def _get_first(self, key: str, default: Optional[str] = None) -> Optional[str]:
         values = self._normalized.get(key.lower())
@@ -359,35 +143,6 @@ class Headers:
 
     def get_all(self, key: str) -> List[str]:
         return list(self._normalized.get(key.lower(), []))
-
-    def _stage_mapping(self) -> Dict[str, StageLocation]:
-        if self._stage_mapping_cache is None:
-            raw_value = self.get("databend-stage-mapping")
-            if raw_value is None:
-                raw_value = self.get("databend_stage_mapping")
-            self._stage_mapping_cache = _load_stage_mapping(raw_value)
-        return self._stage_mapping_cache
-
-    @property
-    def stage_locations(self) -> Dict[str, StageLocation]:
-        return dict(self._stage_mapping())
-
-    def get_stage_location(self, name: str) -> Optional[StageLocation]:
-        return self._stage_mapping().get(name)
-
-    def require_stage_locations(self, names: List[str]) -> Dict[str, StageLocation]:
-        mapping = self._stage_mapping()
-        missing = [name for name in names if name not in mapping]
-        if missing:
-            msg = (
-                "Missing stage mapping for parameter(s): "
-                + ", ".join(sorted(missing))
-                + ".\n"
-                "Please check your CREATE FUNCTION statement to ensure that the stage location is correctly specified.\n"
-                "For example: CREATE FUNCTION ... (stage_param STAGE_LOCATION) ...\n"
-            )
-            raise ValueError(msg)
-        return {name: mapping[name] for name in names}
 
 
 class UserDefinedFunction:
@@ -411,20 +166,12 @@ class UserDefinedFunction:
 class CallableFunction(UserDefinedFunction):
     """Shared implementation for callable UDFs.
 
-    This handles parsing function parameters, stage bindings, and schema
-    construction so both scalar and table-valued functions can reuse the logic.
+    This handles parsing function parameters and schema construction so both
+    scalar and table-valued functions can reuse the logic.
     """
 
     _func: Callable
-    _stage_ref_names: List[str]
     _headers_param: Optional[str]
-    _stage_param_to_ref: Dict[str, str]
-    _stage_param_set: set
-    _arg_order: List[str]
-    _data_arg_names: List[str]
-    _call_arg_layout: List[Tuple[str, str]]
-    _data_arg_indices: Dict[str, int]
-    _sql_parameter_defs: List[str]
     _is_table_function: bool
 
     def __init__(
@@ -433,12 +180,8 @@ class CallableFunction(UserDefinedFunction):
         input_types,
         result_fields,
         name: Optional[str] = None,
-        stage_refs: Optional[List[str]] = None,
     ) -> None:
         self._func = func
-        self._stage_ref_names = list(stage_refs or [])
-        if len(self._stage_ref_names) != len(set(self._stage_ref_names)):
-            raise ValueError("stage_refs contains duplicate parameter names")
 
         spec = inspect.getfullargspec(func)
         arg_names = list(spec.args)
@@ -446,119 +189,26 @@ class CallableFunction(UserDefinedFunction):
         if arg_names and arg_names[-1] == "headers":
             self._headers_param = arg_names.pop()
 
-        annotations = getattr(spec, "annotations", {})
-        annotated_stage_params = [
-            name
-            for name in arg_names
-            if _annotation_matches_stage_location(annotations.get(name))
-        ]
-
-        if self._stage_ref_names:
-            if all(ref in arg_names for ref in self._stage_ref_names):
-                stage_param_python_names = list(self._stage_ref_names)
-            else:
-                stage_param_python_names = annotated_stage_params
-            if len(stage_param_python_names) != len(self._stage_ref_names):
-                raise ValueError(
-                    f"Unable to map stage_refs to function parameters for {func.__name__}"
-                )
-        else:
-            stage_param_python_names = annotated_stage_params
-            self._stage_ref_names = list(stage_param_python_names)
-
-        if self._stage_ref_names and not stage_param_python_names:
-            raise ValueError(
-                f"stage_refs specified for function {func.__name__} but no StageLocation parameters found"
-            )
-
-        if len(stage_param_python_names) != len(set(stage_param_python_names)):
-            raise ValueError("Stage parameters must be unique in function signature")
-
-        self._stage_param_to_ref = {
-            param: ref
-            for param, ref in zip(stage_param_python_names, self._stage_ref_names)
-        }
-        self._stage_param_set = set(stage_param_python_names)
-
-        self._arg_order = list(arg_names)
-        self._data_arg_names = [
-            name for name in self._arg_order if name not in self._stage_param_set
-        ]
         input_type_list = _to_list(input_types)
-        if len(self._data_arg_names) != len(input_type_list):
+        if len(arg_names) != len(input_type_list):
             raise ValueError(
-                f"Function {func.__name__} expects {len(self._data_arg_names)} data argument(s) "
+                f"Function {func.__name__} expects {len(arg_names)} argument(s) "
                 f"but {len(input_type_list)} input type(s) were provided"
             )
 
         data_fields = [
             _to_arrow_field(type_def).with_name(arg_name)
-            for arg_name, type_def in zip(self._data_arg_names, input_type_list)
+            for arg_name, type_def in zip(arg_names, input_type_list)
         ]
         self._input_schema = pa.schema(data_fields)
-        self._data_arg_indices = {
-            name: idx for idx, name in enumerate(self._data_arg_names)
-        }
-
         self._result_schema = pa.schema(result_fields)
         self._name = name or (
             func.__name__ if hasattr(func, "__name__") else func.__class__.__name__
         )
-
-        self._call_arg_layout = []
-        for parameter in self._arg_order:
-            if parameter in self._stage_param_set:
-                self._call_arg_layout.append(("stage", parameter))
-            else:
-                self._call_arg_layout.append(("data", parameter))
-        if self._headers_param:
-            self._call_arg_layout.append(("headers", self._headers_param))
-
-        data_field_map = {field.name: field for field in self._input_schema}
-        self._sql_parameter_defs = []
-        for kind, identifier in self._call_arg_layout:
-            if kind == "stage":
-                stage_ref_name = self._stage_param_to_ref.get(identifier, identifier)
-                self._sql_parameter_defs.append(f"{stage_ref_name} STAGE_LOCATION")
-            elif kind == "data":
-                field = data_field_map[identifier]
-                self._sql_parameter_defs.append(
-                    f"{field.name} {_arrow_field_to_string(field)}"
-                )
-
         self._is_table_function = False
 
     def _ensure_headers(self, headers: Optional[Headers]) -> Headers:
         return headers if isinstance(headers, Headers) else Headers(headers)
-
-    def _resolve_stage_locations(
-        self, headers_obj: Headers
-    ) -> Dict[str, StageLocation]:
-        stage_locations: Dict[str, StageLocation] = {}
-        if self._stage_ref_names:
-            stage_locations_by_ref = headers_obj.require_stage_locations(
-                self._stage_ref_names
-            )
-            stage_locations = {
-                param: stage_locations_by_ref[ref]
-                for param, ref in self._stage_param_to_ref.items()
-            }
-            for name, location in stage_locations.items():
-                stage_type = location.stage_type.lower() if location.stage_type else ""
-                if stage_type and stage_type != "external":
-                    raise ValueError(
-                        f"Stage parameter '{name}' must reference an External stage"
-                    )
-                if not location.storage:
-                    raise ValueError(
-                        f"Stage parameter '{name}' is missing storage configuration"
-                    )
-                storage_type = str(location.storage.get("type", "")).lower()
-                if storage_type == "fs":
-                    raise ValueError(
-                        f"Stage parameter '{name}' must not use 'fs' storage"
-                    )
-        return stage_locations
 
     def _convert_inputs(self, batch: pa.RecordBatch) -> List[List[Any]]:
         processed_inputs: List[List[Any]] = []
@@ -572,24 +222,14 @@ class CallableFunction(UserDefinedFunction):
     def _assemble_args(
         self,
         data_inputs: List[List[Any]],
-        stage_locations: Dict[str, StageLocation],
         headers: Headers,
         row_idx: Optional[int],
     ) -> List[Any]:
-        args: List[Any] = []
-        for kind, identifier in self._call_arg_layout:
-            if kind == "data":
-                data_index = self._data_arg_indices[identifier]
-                values = data_inputs[data_index]
-                args.append(values if row_idx is None else values[row_idx])
-            elif kind == "stage":
-                if identifier not in stage_locations:
-                    raise ValueError(
-                        f"Missing stage mapping for parameter '{identifier}'"
-                    )
-                args.append(stage_locations[identifier])
-            elif kind == "headers":
-                args.append(headers)
+        args: List[Any] = [
+            values if row_idx is None else values[row_idx] for values in data_inputs
+        ]
+        if self._headers_param:
+            args.append(headers)
         return args
 
     def _row_has_null(self, data_inputs: List[List[Any]], row_idx: int) -> bool:
@@ -625,7 +265,6 @@ class ScalarFunction(CallableFunction):
         input_types,
         result_type,
         name=None,
-        stage_refs: Optional[List[str]] = None,
         io_threads=None,
         skip_null=None,
         batch_mode=False,
@@ -636,7 +275,7 @@ class ScalarFunction(CallableFunction):
         if is_table:
             raise ValueError("ScalarFunction result_type must describe a single value")
 
-        super().__init__(func, input_types, result_fields, name, stage_refs)
+        super().__init__(func, input_types, result_fields, name)
         self._io_threads = io_threads
         self._batch_mode = batch_mode
         self._executor = (
@@ -681,12 +320,11 @@ class ScalarFunction(CallableFunction):
             if headers_obj.query_state.is_cancelled():
                 raise QueryCancelledError("Query cancelled")
 
-            stage_locations = self._resolve_stage_locations(headers_obj)
             processed_inputs = self._convert_inputs(batch)
 
             if self._batch_mode:
                 call_args = self._assemble_args(
-                    processed_inputs, stage_locations, headers_obj, row_idx=None
+                    processed_inputs, headers_obj, row_idx=None
                 )
                 column = self._func(*call_args)
             elif self._executor is not None:
@@ -700,9 +338,7 @@ class ScalarFunction(CallableFunction):
                     if self._skip_null and self._row_has_null(processed_inputs, row):
                         column[row] = None
                         continue
-                    call_args = self._assemble_args(
-                        processed_inputs, stage_locations, headers_obj, row
-                    )
+                    call_args = self._assemble_args(processed_inputs, headers_obj, row)
                     futures.append(self._executor.submit(self._func, *call_args))
                     future_rows.append(row)
                 for row, future in zip(future_rows, futures):
@@ -717,9 +353,7 @@ class ScalarFunction(CallableFunction):
                     if self._skip_null and self._row_has_null(processed_inputs, row):
                         column.append(None)
                         continue
-                    call_args = self._assemble_args(
-                        processed_inputs, stage_locations, headers_obj, row
-                    )
+                    call_args = self._assemble_args(processed_inputs, headers_obj, row)
                     column.append(self._func(*call_args))
 
             column = _output_process_func(_list_field(self._result_schema.field(0)))(
@@ -748,7 +382,6 @@ class TableFunction(CallableFunction):
         input_types,
         result_type,
         name=None,
-        stage_refs: Optional[List[str]] = None,
         io_threads=None,
         skip_null=None,
         batch_mode=False,
@@ -766,7 +399,7 @@ class TableFunction(CallableFunction):
                 "TableFunction result_type must describe a table result (list of columns)"
             )
 
-        super().__init__(func, input_types, result_fields, name, stage_refs)
+        super().__init__(func, input_types, result_fields, name)
         self._batch_mode = bool(batch_mode)
         self._is_table_function = True
 
@@ -798,21 +431,18 @@ class TableFunction(CallableFunction):
             if headers_obj.query_state.is_cancelled():
                 raise QueryCancelledError("Query cancelled")
 
-            stage_locations = self._resolve_stage_locations(headers_obj)
             processed_inputs = self._convert_inputs(batch)
 
             if self._batch_mode:
                 call_args = self._assemble_args(
-                    processed_inputs, stage_locations, headers_obj, row_idx=None
+                    processed_inputs, headers_obj, row_idx=None
                 )
                 yield from self._iter_output_batches(self._func(*call_args))
             else:
                 for row in range(batch.num_rows):
                     if headers_obj.query_state.is_cancelled():
                         raise QueryCancelledError("Query cancelled")
-                    call_args = self._assemble_args(
-                        processed_inputs, stage_locations, headers_obj, row
-                    )
+                    call_args = self._assemble_args(processed_inputs, headers_obj, row)
                     yield from self._iter_output_batches(self._func(*call_args))
         finally:
             # Release semaphore only if we successfully acquired it
@@ -1008,7 +638,6 @@ def udf(
     input_types: Union[List[Union[str, pa.DataType]], Union[str, pa.DataType]],
     result_type: Union[str, pa.DataType],
     name: Optional[str] = None,
-    stage_refs: Optional[List[str]] = None,
     io_threads: Optional[int] = 32,
     skip_null: Optional[bool] = False,
     batch_mode: Optional[bool] = False,
@@ -1021,7 +650,6 @@ def udf(
     - input_types: describe each argument's type.
     - result_type: single type or column list describing the result(s).
     - name: optional function name exposed to Databend.
-    - stage_refs: optional list of parameter names treated as stage locations.
     - io_threads: number of threads for IO bound scalar functions.
     - skip_null: when True, NULL inputs bypass the function and yield NULL output.
     - batch_mode: allow passing entire columns to the function rather than per-row calls.
@@ -1043,7 +671,6 @@ def udf(
                 input_types,
                 result_type,
                 name,
-                stage_refs=stage_refs,
                 io_threads=None,
                 skip_null=skip_null,
                 batch_mode=batch_mode,
@@ -1061,7 +688,6 @@ def udf(
                 input_types,
                 result_type,
                 name,
-                stage_refs=stage_refs,
                 io_threads=io_threads,
                 skip_null=skip_null,
                 batch_mode=batch_mode,
@@ -1077,7 +703,6 @@ def udf(
             input_types,
             result_type,
             name,
-            stage_refs=stage_refs,
             skip_null=skip_null,
             batch_mode=batch_mode,
             max_concurrency=max_concurrency,
@@ -1267,12 +892,10 @@ class UDFServer(FlightServerBase):
         if name in self._functions:
             raise ValueError("Function already exists: " + name)
         self._functions[name] = udf
-        parameter_defs = getattr(udf, "_sql_parameter_defs", None)
-        if parameter_defs is None:
-            parameter_defs = [
-                f"{field.name} {_arrow_field_to_string(field)}"
-                for field in udf._input_schema
-            ]
+        parameter_defs = [
+            f"{field.name} {_arrow_field_to_string(field)}"
+            for field in udf._input_schema
+        ]
         input_types = ", ".join(parameter_defs)
         if getattr(udf, "_is_table_function", False):
             column_defs = ", ".join(
